@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.spotdl-cache
+.git/
+.gitignore
+README.md
+docs/
+.spotdl-cache
+.superpowers/

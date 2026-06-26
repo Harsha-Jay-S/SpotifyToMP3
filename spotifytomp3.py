@@ -558,7 +558,34 @@ def do_venv_info() -> None:
                         border_style=GRN, box=box.ROUNDED, padding=(0,1)))
 
 # ─────────────────────────────────────────────────────────────────────────────
-#  Shell — readline + main loop
+#  Core: Download
+# ─────────────────────────────────────────────────────────────────────────────
+def do_download(url: str, cfg: dict) -> None:
+    parsed = parse_spotify_url(url)
+    if not parsed:
+        err("Not a valid Spotify URL.")
+        return
+    stype, _sid = parsed
+    console.print()
+    info_msg(f"Downloading {stype} from {url}")
+    with Progress(
+        SpinnerColumn(), TextColumn("[progress.description]{task.description}"),
+        BarColumn(), TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+        console=console, transient=True,
+    ) as progress:
+        task = progress.add_task(f"[bold {GRN}]Preparing…[/]", total=100)
+        try:
+            results, meta = download(url, cfg, lambda s, p: progress.update(task, description=f"[bold {GRN}]{s}[/]", completed=p))
+        except Exception as e:
+            err(f"Download failed: {e}")
+            return
+    for r in results:
+        show_track_card(r.get("tags", r), Path(r.get("file", ".")))
+    ok(f"Saved {len(results)} file(s) under {BASE_DIR}")
+    console.print()
+
+# ─────────────────────────────────────────────────────────────────────────────
+#  Core: Shell — readline + main loop
 # ─────────────────────────────────────────────────────────────────────────────
 COMMANDS = ["download","info","library","search","settings","history",
             "venv","clear","banner","help","exit","quit","q"]

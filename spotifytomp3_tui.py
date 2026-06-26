@@ -19,13 +19,8 @@
 
 from __future__ import annotations
 
-import os, re, json, subprocess, shutil, tempfile, time, base64, threading
-from datetime import datetime
+import os
 from pathlib import Path
-from typing import Optional
-
-import requests
-from mutagen import File as MutagenFile
 
 # ─── Constants & Palette ──────────────────────────────────────────────────────
 VERSION       = "3.0.0"

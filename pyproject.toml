@@ -1,6 +1,6 @@
 [project]
 name = "spotifytomp3"
-version = "2.0.0"
+version = "3.0.0"
 description = "Spotify to MP3 downloader with CLI and TUI"
 requires-python = ">=3.10"
 

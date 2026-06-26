@@ -100,6 +100,7 @@ if _SENTINEL not in os.environ:
     PACKAGES = [
         ("setuptools<70.0.0", "Python package tools"),
         ("rich",     "Terminal UI engine"),
+        ("textual",  "TUI framework"),
         ("spotdl",   "Spotify → MP3 download engine"),
         ("mutagen",  "ID3 tag reader / writer"),
         ("requests", "HTTP client"),
@@ -194,6 +195,22 @@ from rich.rule import Rule
 from rich.markup import escape
 from rich.progress import Progress, SpinnerColumn, BarColumn, TextColumn, TimeElapsedColumn
 
+from core import (
+    _as_bool, validated_config, load_config, save_config,
+    _is_unknown_genre, _norm_text, parse_spotify_url,
+    fetch_oembed, spotify_credentials, fetch_spotify_token,
+    _spotify_get, fetch_itunes_genre, _track_info_from_api,
+    fetch_spotify_track_info, fetch_display_info,
+    fetch_spotify_search_tracks, spotify_type_label,
+    _spotify_env_hint, _genre_hint,
+    _clean_genre, read_audio_tags, genre_folder,
+    duration_fmt, _human_size, _genre_icon,
+    _spotdl_bin, spotdl_mode, download,
+    CONFIG_DIR, HISTORY_F, MUSIC_DIR,
+    _TOKEN_CACHE, _ID3V1,
+    GENRE_ICONS, ALLOWED_FORMATS, ALLOWED_BITRATES, AUDIO_EXTS,
+)
+
 # ─────────────────────────────────────────────────────────────────────────────
 #  Constants & Spotify colour palette
 # ─────────────────────────────────────────────────────────────────────────────
@@ -202,9 +219,6 @@ BASE_DIR    = Path.home() / "spotify_songs"
 CONFIG_FILE = Path.home() / ".spotifytomp3.json"
 HISTORY_F   = Path.home() / ".spotifytomp3_history"
 PROMPT_STR  = "[bold #1DB954]spotify2mp3[/bold #1DB954][bold white]>[/bold white] "
-ALLOWED_FORMATS = {"mp3", "flac", "ogg"}
-ALLOWED_BITRATES = {"128k", "192k", "256k", "320k"}
-AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".mp4", ".aac", ".wav"}
 
 GRN = "#1DB954"   # Spotify Green
 WHT = "#FFFFFF"   # White
@@ -216,13 +230,6 @@ CYN = "#56B4D3"   # Cyan
 
 console = Console(highlight=False)
 
-GENRE_ICONS: dict[str, str] = {
-    "pop":"🎵","rock":"🎸","hip-hop":"🎤","rap":"🎤","r&b":"🎶","soul":"🎶",
-    "jazz":"🎷","blues":"🎷","classical":"🎻","electronic":"🎛️","dance":"🎛️",
-    "edm":"🎛️","country":"🤠","folk":"🪕","metal":"⚡","punk":"⚡",
-    "indie":"🌿","alternative":"🌿","latin":"🌴","reggae":"🌴",
-    "k-pop":"✨","anime":"🌸","unknown":"🎧",
-}
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Banner
@@ -244,342 +251,6 @@ BANNER = r"""
 """
 TAGLINE = "  🎵  Stream Less · Own More · Vibe Always  🎵"
 BUILD   = f"  v{VERSION}  ·  spotdl engine  ·  ephemeral venv  ·  MIT"
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  Config
-# ─────────────────────────────────────────────────────────────────────────────
-DEFAULT_CONFIG: dict = {
-    "format":"mp3","bitrate":"320k","threads":4,
-    "overwrite":False,"lyrics":True,"cover_art":True,
-    "auto_genre_folder":True,"fallback_genre":"Unknown","history":[],
-}
-
-def _as_bool(value: object, default: bool = False) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, (int, float)):
-        return bool(value)
-    if isinstance(value, str):
-        v = value.strip().lower()
-        if v in ("true", "1", "yes", "on"):
-            return True
-        if v in ("false", "0", "no", "off"):
-            return False
-    return default
-
-def _validated_config(cfg: dict) -> dict:
-    clean = DEFAULT_CONFIG.copy()
-    if isinstance(cfg, dict):
-        clean.update(cfg)
-
-    fmt = str(clean.get("format", DEFAULT_CONFIG["format"])).strip().lower()
-    clean["format"] = fmt if fmt in ALLOWED_FORMATS else DEFAULT_CONFIG["format"]
-
-    bitrate = str(clean.get("bitrate", DEFAULT_CONFIG["bitrate"])).strip().lower()
-    clean["bitrate"] = bitrate if bitrate in ALLOWED_BITRATES else DEFAULT_CONFIG["bitrate"]
-
-    try:
-        threads = int(clean.get("threads", DEFAULT_CONFIG["threads"]))
-    except (TypeError, ValueError):
-        threads = DEFAULT_CONFIG["threads"]
-    clean["threads"] = max(1, threads)
-
-    for key in ("overwrite", "lyrics", "cover_art", "auto_genre_folder"):
-        clean[key] = _as_bool(clean.get(key, DEFAULT_CONFIG[key]), DEFAULT_CONFIG[key])
-
-    fallback = str(clean.get("fallback_genre", DEFAULT_CONFIG["fallback_genre"])).strip()
-    clean["fallback_genre"] = fallback or DEFAULT_CONFIG["fallback_genre"]
-    clean["history"] = clean.get("history", []) if isinstance(clean.get("history", []), list) else []
-    return clean
-
-def load_config() -> dict:
-    if CONFIG_FILE.exists():
-        try:
-            with open(CONFIG_FILE) as f:
-                return _validated_config({**DEFAULT_CONFIG, **json.load(f)})
-        except Exception:
-            pass
-    return _validated_config(DEFAULT_CONFIG)
-
-def save_config(cfg: dict) -> None:
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(_validated_config(cfg), f, indent=2)
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  Spotify URL helpers
-# ─────────────────────────────────────────────────────────────────────────────
-SPOTIFY_RE = re.compile(
-    r"^https?://open\.spotify\.com/(track|album|playlist|artist)/([A-Za-z0-9]+)(?:[/?#].*)?$",
-    re.IGNORECASE,
-)
-SPOTIPY_CLIENT_ID_ENV = "SPOTIPY_CLIENT_ID"
-SPOTIPY_CLIENT_SECRET_ENV = "SPOTIPY_CLIENT_SECRET"
-_TOKEN_CACHE: dict[str, object] = {"value": "", "expires_at": 0.0}
-
-def _is_unknown_genre(genre: Optional[str]) -> bool:
-    if genre is None:
-        return True
-    g = str(genre).strip().lower()
-    return g in ("", "—", "-", "unknown", "none", "null", "n/a")
-
-def _norm_text(s: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", s.lower())
-
-def parse_spotify_url(url: str) -> Optional[tuple[str, str]]:
-    m = SPOTIFY_RE.match(url.strip())
-    return (m.group(1).lower(), m.group(2)) if m else None
-
-def fetch_oembed(url: str) -> Optional[dict]:
-    try:
-        r = requests.get("https://open.spotify.com/oembed", params={"url": url}, timeout=8)
-        return r.json() if r.ok else None
-    except Exception:
-        return None
-
-def spotify_credentials() -> Optional[tuple[str, str]]:
-    cid = os.environ.get(SPOTIPY_CLIENT_ID_ENV, "").strip()
-    csec = os.environ.get(SPOTIPY_CLIENT_SECRET_ENV, "").strip()
-    return (cid, csec) if cid and csec else None
-
-def fetch_spotify_token() -> Optional[str]:
-    cached = str(_TOKEN_CACHE.get("value") or "")
-    exp = float(_TOKEN_CACHE.get("expires_at") or 0.0)
-    if cached and time.time() < exp - 20:
-        return cached
-
-    creds = spotify_credentials()
-    if not creds:
-        return None
-    cid, csec = creds
-
-    auth = base64.b64encode(f"{cid}:{csec}".encode("utf-8")).decode("ascii")
-    try:
-        token_rsp = requests.post(
-            "https://accounts.spotify.com/api/token",
-            data={"grant_type": "client_credentials"},
-            headers={"Authorization": f"Basic {auth}"},
-            timeout=8,
-        )
-        if not token_rsp.ok:
-            return None
-        data = token_rsp.json()
-        token = data.get("access_token")
-        expires_in = int(data.get("expires_in") or 0)
-        if not token:
-            return None
-        _TOKEN_CACHE["value"] = token
-        _TOKEN_CACHE["expires_at"] = time.time() + max(expires_in, 60)
-        return str(token)
-    except Exception:
-        return None
-
-def _spotify_get(path: str, token: str, params: Optional[dict] = None) -> Optional[dict]:
-    try:
-        rsp = requests.get(
-            f"https://api.spotify.com{path}",
-            params=params,
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=8,
-        )
-        if not rsp.ok:
-            return None
-        return rsp.json()
-    except Exception:
-        return None
-
-def fetch_itunes_genre(title: str, artist: str = "") -> Optional[str]:
-    if not title.strip():
-        return None
-    query = f"{title} {artist}".strip()
-    try:
-        rsp = requests.get(
-            "https://itunes.apple.com/search",
-            params={"term": query, "entity": "song", "limit": "8"},
-            timeout=8,
-        )
-        if not rsp.ok:
-            return None
-        items = rsp.json().get("results") or []
-        if not items:
-            return None
-
-        nt = _norm_text(title)
-        na = _norm_text(artist)
-        for item in items:
-            g = item.get("primaryGenreName")
-            if not g:
-                continue
-            it = _norm_text(str(item.get("trackName") or ""))
-            ia = _norm_text(str(item.get("artistName") or ""))
-            title_ok = bool(nt) and (nt in it or it in nt)
-            artist_ok = (not na) or (na in ia or ia in na)
-            if title_ok and artist_ok:
-                return str(g)
-
-        first = items[0].get("primaryGenreName")
-        return str(first) if first else None
-    except Exception:
-        return None
-
-def _track_info_from_api(track: dict, genre: str = "—") -> dict:
-    album = track.get("album") or {}
-    artists_list = track.get("artists") or []
-    artists = ", ".join(a.get("name", "") for a in artists_list if a.get("name"))
-    images = album.get("images") or []
-    art_url = images[0].get("url") if images and isinstance(images[0], dict) else None
-    release = album.get("release_date") or ""
-    year = release[:4] if release else ""
-    return {
-        "title": track.get("name") or "—",
-        "artist": artists or "—",
-        "album": album.get("name") or "—",
-        "year": year or "—",
-        "genre": genre,
-        "duration": duration_fmt(int((track.get("duration_ms") or 0) / 1000)) if track.get("duration_ms") else "—",
-        "popularity": str(track.get("popularity", "—")),
-        "explicit": "Yes" if track.get("explicit") else "No",
-        "art": art_url,
-        "track_number": str(track.get("track_number", "—")),
-        "disc_number": str(track.get("disc_number", "—")),
-        "spotify_url": ((track.get("external_urls") or {}).get("spotify") or "—"),
-    }
-
-def fetch_spotify_track_info(track_id: str) -> Optional[dict]:
-    token = fetch_spotify_token()
-    if not token:
-        return None
-
-    track = _spotify_get(f"/v1/tracks/{track_id}", token)
-    if not track:
-        return None
-
-    artists_list = track.get("artists") or []
-    artists_text = ", ".join(a.get("name", "") for a in artists_list if a.get("name"))
-    first_artist_id = artists_list[0].get("id") if artists_list and isinstance(artists_list[0], dict) else None
-
-    genres = "—"
-    if first_artist_id:
-        artist_data = _spotify_get(f"/v1/artists/{first_artist_id}", token)
-        if artist_data:
-            g = artist_data.get("genres") or []
-            genres = ", ".join(g[:3]) if g else "—"
-
-    if _is_unknown_genre(genres):
-        alt_genre = fetch_itunes_genre(str(track.get("name") or ""), artists_text)
-        if alt_genre:
-            genres = alt_genre
-
-    return _track_info_from_api(track, genres)
-
-def fetch_display_info(url: str, stype: str) -> tuple[Optional[dict], bool]:
-    oembed = fetch_oembed(url)
-    if stype == "track":
-        parsed = parse_spotify_url(url)
-        if parsed and spotify_credentials():
-            api_info = fetch_spotify_track_info(parsed[1])
-            if api_info:
-                return ({**(oembed or {}), **api_info}, True)
-    return (oembed, False)
-
-def fetch_spotify_search_tracks(query: str, limit: int = 10) -> list[dict]:
-    token = fetch_spotify_token()
-    if not token:
-        return []
-
-    data = _spotify_get(
-        "/v1/search",
-        token,
-        params={"q": query, "type": "track", "limit": str(limit)},
-    )
-    if not data:
-        return []
-
-    items = ((data.get("tracks") or {}).get("items")) or []
-    return [_track_info_from_api(t) for t in items if isinstance(t, dict)]
-
-def _spotify_env_hint() -> str:
-    return (
-        f"Set env vars {SPOTIPY_CLIENT_ID_ENV} and {SPOTIPY_CLIENT_SECRET_ENV} "
-        f"to enable Spotify API metadata."
-    )
-
-def _genre_hint() -> str:
-    return "Genre fallback source: iTunes Search API when Spotify has no artist genre."
-
-def spotify_type_label(t: str) -> str:
-    return {"track":"🎵 Track","album":"💿 Album",
-            "playlist":"📋 Playlist","artist":"🎤 Artist"}.get(t, t.title())
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  ID3 / mutagen helpers
-# ─────────────────────────────────────────────────────────────────────────────
-_ID3V1: list[str] = [
-    "Blues","Classic Rock","Country","Dance","Disco","Funk","Grunge","Hip-Hop",
-    "Jazz","Metal","New Age","Oldies","Other","Pop","R&B","Rap","Reggae","Rock",
-    "Techno","Industrial","Alternative","Ska","Death Metal","Pranks","Soundtrack",
-    "Euro-Techno","Ambient","Trip-Hop","Vocal","Jazz+Funk","Fusion","Trance",
-    "Classical","Instrumental","Acid","House","Game","Sound Clip","Gospel","Noise",
-    "AlternRock","Bass","Soul","Punk","Space","Meditative","Instrumental Pop",
-    "Instrumental Rock","Ethnic","Gothic","Darkwave","Techno-Industrial","Electronic",
-    "Pop-Folk","Eurodance","Dream","Southern Rock","Comedy","Cult","Gangsta","Top 40",
-    "Christian Rap","Pop/Funk","Jungle","Native American","Cabaret","New Wave",
-    "Psychadelic","Rave","Showtunes","Trailer","Lo-Fi","Tribal","Acid Punk",
-    "Acid Jazz","Polka","Retro","Musical","Rock & Roll","Hard Rock",
-]
-
-def _clean_genre(raw: str) -> str:
-    raw = raw.strip()
-    if not raw or raw.lower() in ("","none","null"):
-        return "Unknown"
-    m = re.match(r"\((\d+)\)", raw)
-    if m:
-        idx = int(m.group(1))
-        return _ID3V1[idx] if idx < len(_ID3V1) else "Unknown"
-    return raw.split(";")[0].split("/")[0].strip() or "Unknown"
-
-def read_audio_tags(path: Path) -> dict:
-    info: dict = {k: None for k in ("title","artist","album","year","genre","duration")}
-    try:
-        audio = MutagenFile(path)
-        if not audio:
-            return info
-        tags = getattr(audio, "tags", None) or {}
-        title = tags.get("TIT2", path.stem)
-        artist = tags.get("TPE1", "Unknown")
-        album = tags.get("TALB", "")
-        year = tags.get("TDRC", "")
-        genre = tags.get("TCON", "")
-        info["title"] = str(title)
-        info["artist"] = str(artist)
-        info["album"] = str(album)
-        info["year"] = str(year)
-        info["genre"] = _clean_genre(str(genre))
-        length = getattr(getattr(audio, "info", None), "length", None)
-        if length is not None:
-            info["duration"] = int(length)
-    except Exception:
-        pass
-    return info
-
-def genre_folder(genre: str) -> str:
-    return re.sub(r'[<>:"/\\|?*]', "", genre).strip() or "Unknown"
-
-def duration_fmt(secs: Optional[int]) -> str:
-    if secs is None: return "?"
-    m, s = divmod(int(secs), 60)
-    return f"{m}:{s:02d}"
-
-def _human_size(b: int) -> str:
-    for u in ("B","KB","MB","GB"):
-        if b < 1024: return f"{b:.1f} {u}"
-        b //= 1024  # type: ignore
-    return f"{b:.1f} TB"
-
-def _genre_icon(genre: str) -> str:
-    g = genre.lower()
-    for k, ic in GENRE_ICONS.items():
-        if k in g: return ic
-    return GENRE_ICONS["unknown"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Display helpers
@@ -679,238 +350,6 @@ def err(msg: str)      -> None: console.print(f"  [bold {RED}]✖  {escape(msg)}
 def ok(msg: str)       -> None: console.print(f"  [bold {GRN}]✔  {escape(msg)}[/]")
 def info_msg(msg: str) -> None: console.print(f"  [bold {CYN}]ℹ  {escape(msg)}[/]")
 def warn(msg: str)     -> None: console.print(f"  [bold {YLW}]⚠  {escape(msg)}[/]")
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  spotdl binary — resolved to venv's own copy
-# ─────────────────────────────────────────────────────────────────────────────
-def _spotdl_bin() -> str:
-    venv = os.environ.get(_SENTINEL, "")
-    if venv:
-        if os.name == 'nt':
-            c = Path(venv) / "Scripts" / "spotdl.exe"
-        else:
-            c = Path(venv) / "bin" / "spotdl"
-        if c.exists():
-            return str(c)
-    return shutil.which("spotdl") or "spotdl"
-
-def _run_spotdl(args: list[str]) -> subprocess.CompletedProcess[str]:
-    runner = (
-        "import asyncio,sys;"
-        "from spotdl import console_entry_point;"
-        "asyncio.set_event_loop(asyncio.new_event_loop());"
-        "sys.argv=['spotdl',*sys.argv[1:]];"
-        "raise SystemExit(console_entry_point())"
-    )
-    return subprocess.run([sys.executable, "-c", runner, *args], text=True, capture_output=True)
-
-def _run_spotdl_with_progress(args: list[str], label: str) -> subprocess.CompletedProcess[str]:
-    runner = (
-        "import asyncio,sys;"
-        "from spotdl import console_entry_point;"
-        "asyncio.set_event_loop(asyncio.new_event_loop());"
-        "sys.argv=['spotdl',*sys.argv[1:]];"
-        "raise SystemExit(console_entry_point())"
-    )
-    cmd = [sys.executable, "-c", runner, *args]
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        stdin=subprocess.DEVNULL,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        bufsize=1
-    )
-    stdout_chunks: list[str] = []
-    stderr_chunks: list[str] = []
-
-    def _drain(stream: object, sink: list[str]) -> None:
-        if stream is None:
-            return
-        try:
-            while True:
-                chunk = stream.read(1024)
-                if not chunk:
-                    break
-                sink.append(chunk)
-        except Exception:
-            pass
-
-    out_t = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
-    err_t = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
-    out_t.start()
-    err_t.start()
-
-    try:
-        with Progress(
-            SpinnerColumn(style=GRN),
-            TextColumn("[progress.description]{task.description}"),
-            BarColumn(bar_width=28, complete_style=GRN, finished_style=GRN),
-            TimeElapsedColumn(),
-            console=console,
-            transient=True,
-        ) as progress:
-            task = progress.add_task(f"Downloading {label}…", total=100)
-            phase = 0
-            while proc.poll() is None:
-                phase = (phase + 2) % 100
-                progress.update(task, completed=phase)
-                time.sleep(0.12)
-            progress.update(task, completed=100)
-        proc.wait()
-    except KeyboardInterrupt:
-        proc.kill()
-        proc.wait()
-        raise
-    finally:
-        out_t.join(timeout=1)
-        err_t.join(timeout=1)
-
-    return subprocess.CompletedProcess(cmd, proc.returncode, "".join(stdout_chunks), "".join(stderr_chunks))
-
-def _spotdl_mode(bin_path: str) -> str:
-    try:
-        help_out = subprocess.run(
-            [bin_path, "--help"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        txt = (help_out.stdout + "\n" + help_out.stderr).lower()
-        if "query [query ...]" in txt and "--output-format" in txt:
-            return "legacy"
-    except Exception:
-        pass
-    return "modern"
-
-# ─────────────────────────────────────────────────────────────────────────────
-#  Core: Download
-# ─────────────────────────────────────────────────────────────────────────────
-def do_download(url: str, cfg: dict) -> None:
-    cfg = _validated_config(cfg)
-    parsed = parse_spotify_url(url)
-    if not parsed:
-        err("Not a valid Spotify URL.  Example: https://open.spotify.com/track/<id>")
-        return
-    stype, _ = parsed
-    BASE_DIR.mkdir(parents=True, exist_ok=True)
-
-    console.print()
-    with console.status(f"[bold {GRN}]Fetching Spotify metadata …[/]", spinner="dots"):
-        display_info, _ = fetch_display_info(url, stype)
-    if display_info:
-        show_info_panel(display_info, url, stype)
-    else:
-        warn("Could not reach Spotify oEmbed — proceeding anyway.")
-
-    with tempfile.TemporaryDirectory(prefix="s2mp3_dl_") as tmpdir:
-        tmp = Path(tmpdir)
-        spotdl = _spotdl_bin()
-        mode = _spotdl_mode(spotdl)
-
-        output_template = str(tmp / "{artist} - {title}.{output-ext}")
-
-        if mode == "legacy":
-            spotdl_args = [url,
-                           "--output", output_template,
-                           "--output-format", cfg.get("format", "mp3"),
-                           "--download-threads", str(cfg.get("threads", 4))]
-            if cfg.get("lyrics", True):
-                spotdl_args += ["--lyrics-provider", "musixmatch"]
-            if cfg.get("bitrate", "320k") != "320k":
-                warn("This spotdl version does not expose bitrate control; using its default.")
-            if not cfg.get("cover_art", True):
-                warn("This spotdl version does not expose a no-cover flag; keeping default behavior.")
-        else:
-            spotdl_args = ["download", url,
-                           "--output",  output_template,
-                           "--format",  cfg.get("format", "mp3"),
-                           "--bitrate", cfg.get("bitrate", "320k"),
-                           "--threads", str(cfg.get("threads", 4)),
-                           "--overwrite", "force",
-                           "--simple-tui",
-                           "--log-level", "ERROR"]
-            if cfg.get("lyrics", True):
-                spotdl_args += ["--lyrics", "musixmatch"]
-            if not cfg.get("cover_art", True):
-                spotdl_args.append("--no-cover")
-
-        cmd = [spotdl, *spotdl_args]
-
-        console.print()
-        console.print(Panel(f"[{GRN}]$ {escape(' '.join(cmd))}[/]",
-                            title=f"[bold {LGY}]spotdl engine[/]",
-                            border_style=DGY, box=box.SIMPLE))
-        console.print()
-
-        t0     = time.time()
-        try:
-            result = _run_spotdl_with_progress(spotdl_args, stype)
-            if result.stdout:
-                sys.stdout.write(result.stdout)
-                sys.stdout.flush()
-            if result.stderr:
-                sys.stderr.write(result.stderr)
-                sys.stderr.flush()
-            elapsed = time.time() - t0
-
-            if result.returncode != 0:
-                combined = f"{result.stdout}\n{result.stderr}".lower()
-                if "rate/request limit" in combined or "retry will occur after" in combined:
-                    warn("spotdl hit a rate limit. Wait for the cooldown to expire before retrying.")
-                else:
-                    err("spotdl exited with an error — see output above.")
-                return
-        except KeyboardInterrupt:
-            warn("Download cancelled by user.")
-            return
-        except FileNotFoundError:
-            err("spotdl executable not found. Your environment may be broken.")
-            return
-
-        audio_files = sorted(p for p in tmp.rglob("*") if p.is_file() and p.suffix.lower() in AUDIO_EXTS)
-        if not audio_files:
-            err("No audio files produced. Possibly a region/availability issue.")
-            return
-
-        ok(f"Downloaded {len(audio_files)} file(s) in {elapsed:.1f}s")
-        console.print()
-
-        moved: list[Path] = []
-        for audio_file in audio_files:
-            tags  = read_audio_tags(audio_file)
-            genre = tags.get("genre")
-            if _is_unknown_genre(genre):
-                alt_genre = fetch_itunes_genre(
-                    str(tags.get("title") or audio_file.stem),
-                    str(tags.get("artist") or ""),
-                )
-                if alt_genre:
-                    genre = alt_genre
-                    tags["genre"] = alt_genre
-
-            genre = genre or cfg.get("fallback_genre", "Unknown")
-            dest_dir = (BASE_DIR / genre_folder(genre)) if cfg.get("auto_genre_folder",True) else BASE_DIR
-            dest_dir.mkdir(parents=True, exist_ok=True)
-            dest = dest_dir / audio_file.name
-            if dest.exists() and not cfg.get("overwrite", False):
-                ts   = datetime.now().strftime("%Y%m%d%H%M%S")
-                dest = dest_dir / f"{dest.stem}_{ts}{dest.suffix}"
-            shutil.move(str(audio_file), dest)
-            moved.append(dest)
-            show_track_card(tags, dest)
-
-        cfg.setdefault("history", [])
-        for d in moved:
-            cfg["history"].insert(0, {"url":url,"file":str(d),
-                                      "time":datetime.now().isoformat(timespec="seconds")})
-        cfg["history"] = cfg["history"][:50]
-        save_config(cfg)
-        console.print(Rule(style=GRN))
-        ok(f"Files saved under {BASE_DIR}")
-        console.print()
 
 # ─────────────────────────────────────────────────────────────────────────────
 #  Core: Info
@@ -1212,4 +651,9 @@ def _goodbye() -> None:
 
 # ─────────────────────────────────────────────────────────────────────────────
 if __name__ == "__main__":
-    shell()
+    if "--cli" in sys.argv:
+        sys.argv.remove("--cli")
+        shell()
+    else:
+        from spotifytomp3_tui import run_tui
+        run_tui()
